@@ -38,7 +38,7 @@ th,td{padding:8px;border-bottom:1px solid #2a3c52}th:first-child{text-align:left
 <h2>Relative orientation · Estes Green Eggs</h2>
 <p id="freshness" class="small" data-stale="false">Waiting for live IMU data</p>
 <canvas id="view" role="img" aria-label="Estes Green Eggs orientation estimate"></canvas>
-<p class="small">The model integrates gyro rates from the last reset. Its orientation can drift. The live sender targets 20 Hz (one packet every 50 ms). Demo mode also runs at 20 Hz. Calibrate the sensor mounting below to match the model to your airframe. Reset orientation makes the current pose the new reference.</p>
+<p class="small">The twin follows gyro motion and corrects tilt when the sensor is still. Heading can drift. For an upright reference, hold the nose up and still before clicking Reset orientation. Live and demo telemetry target 20 Hz.</p>
 </section>
 <section>
 <h2>MPU-6500 readings</h2>
@@ -60,10 +60,11 @@ th,td{padding:8px;border-bottom:1px solid #2a3c52}th:first-child{text-align:left
 </main>
 <section style="margin-top:16px">
 <h2>Sensor mounting calibration</h2>
-<p class="small">With live telemetry connected, hold the nose straight up for one second, then capture it. Hold the airframe level with its top facing up for one second, then capture the second pose.</p>
+<p class="small">Keep the sensor fixed in its mount. Brace the rocket nose straight up for three seconds, then capture it. Next, support the rocket horizontally with its marked top facing up for three seconds and capture the second pose.</p>
 <div class="controls">
 <button id="nose" disabled>Capture nose up</button>
 <button id="top" disabled>Capture top up</button>
+<button id="gyroBias" disabled>Calibrate gyro while still</button>
 <button id="clear">Clear calibration</button>
 </div>
 <p id="calibration" class="small" role="status"></p>
@@ -99,6 +100,10 @@ const stillSamples = [];
 const storageKey = "rocket-telemetry-mounting-v1";
 let mounting = loadMounting();
 let noseUp = null;
+let noseBias = null;
+let gravityReference = null;
+const gyroBiasKey = "rocket-telemetry-gyro-bias-v1";
+let gyroBias = loadGyroBias();
 let liveSamples = false;
 let port = null;
 let reader = null;
@@ -120,17 +125,33 @@ function loadMounting() {
   return null;
 }
 
+function loadGyroBias() {
+  try {
+    const bias = JSON.parse(localStorage.getItem(gyroBiasKey));
+    if (Array.isArray(bias) && bias.length === 3 && bias.every(Number.isFinite)) return bias;
+  } catch {}
+  return [0,0,0];
+}
+
+function saveGyroBias(bias) {
+  gyroBias = bias;
+  try { localStorage.setItem(gyroBiasKey,JSON.stringify(bias)); } catch {}
+}
+
 function calibrationButtons() {
   recorderButtons();
   byId('nose').disabled = !liveSamples;
   byId('top').disabled = !liveSamples || !noseUp;
-  byId('clear').disabled = !mounting && !noseUp;
+  byId('gyroBias').disabled = !liveSamples;
+  byId('clear').disabled = !mounting && !noseUp && !gyroBias.some(Boolean);
 }
 
 function clearCapture() {
   stillSamples.length = 0;
   liveSamples = false;
   noseUp = null;
+  noseBias = null;
+  gravityReference = null;
   calibrationButtons();
   calibrationMessage(mounting ? 'Mounting calibration active.' : 'Default mapping: sensor +Z points toward the nose.');
 }
@@ -139,57 +160,77 @@ function calibrationMessage(message) {
   byId('calibration').textContent = message;
 }
 
-function upFromSamples() {
-  if (stillSamples.length < 2 || stillSamples.at(-1).ms - stillSamples[0].ms < 300) {
-    calibrationMessage('Hold the airframe still for one second and capture again.');
-    return null;
+function stationaryPose(samples, minDuration, minSamples, maxGyroSpeed, removeBias = false) {
+  if (samples.length < minSamples || samples.at(-1).ms - samples[0].ms < minDuration) return null;
+  const mean = Array.from({length:6},(_,axis)=>samples.reduce((sum,s)=>sum+s.values[axis],0)/samples.length);
+  const accel = mean.slice(0,3), gyro = mean.slice(3);
+  if (Math.abs(Math.hypot(...accel)-1) > .12) return null;
+  for (const sample of samples) {
+    const linear = sample.values.slice(0,3).map((v,i)=>v-accel[i]);
+    const angular = sample.values.slice(3);
+    if (Math.hypot(...linear) > .045 || Math.hypot(...angular.map((v,i)=>v-gyro[i])) > 2.5 ||
+        Math.hypot(...angular.map((v,i)=>v-(removeBias ? gyroBias[i] : 0))) > maxGyroSpeed) return null;
   }
-  const acceleration = stillSamples.map(sample => sample.values.slice(0,3));
-  const average = [0,1,2].map(axis => acceleration.reduce((sum,values) => sum + values[axis],0)/acceleration.length);
-  const magnitude = Math.hypot(...average);
-  if (magnitude < .8 || magnitude > 1.2 ||
-      acceleration.some(values => Math.hypot(...values.map((v,i) => v-average[i])) > .08) ||
-      stillSamples.some(sample => Math.hypot(...sample.values.slice(3)) > 10)) {
-    calibrationMessage('The sensor needs to be still. Set it down in the requested pose and capture again.');
-    return null;
-  }
-  return unit(average);
+  return {up:unit(accel),gyro};
 }
 
-byId('nose').onclick = () => {
-  const up = upFromSamples();
-  if (!up) return;
-  noseUp = up;
+function capturePose() {
+  const recent = performance.now()-lastLiveArrival < 500;
+  const pose = recent && stationaryPose(stillSamples,2400,36,10);
+  if (!pose) calibrationMessage("Keep the rocket braced and still for three seconds while live data arrives, then try again.");
+  return pose;
+}
+
+byId("nose").onclick = () => {
+  const pose = capturePose();
+  if (!pose) return;
+  noseUp = pose.up;
+  noseBias = pose.gyro;
   calibrationButtons();
-  calibrationMessage('Nose saved. Hold the airframe level with its top facing up, then capture top up.');
+  calibrationMessage("Nose saved. Brace the rocket horizontally with its marked top facing up for three seconds.");
 };
 
-byId('top').onclick = () => {
-  const up = upFromSamples();
-  if (!up || !noseUp) return;
-  const alignment = dot3(up,noseUp);
-  if (Math.abs(alignment) > .30) {
-    calibrationMessage('The poses need to be about 90° apart. Hold the nose level with the top facing up.');
+byId("top").onclick = () => {
+  if (!noseUp) return;
+  const pose = capturePose();
+  if (!pose) return;
+  const alignment = dot3(pose.up,noseUp);
+  if (Math.abs(alignment) > Math.sin(8*Math.PI/180)) {
+    calibrationMessage("The two poses need to be within 8° of perpendicular. Check that the nose is horizontal and the marked top faces up.");
     return;
   }
-  const top = unit(up.map((value,i) => value-alignment*noseUp[i]));
-  mounting = [cross(top,noseUp), top, noseUp];
+  const top = unit(pose.up.map((value,i)=>value-alignment*noseUp[i]));
+  mounting = [cross(top,noseUp),top,noseUp];
+  saveGyroBias(pose.gyro.map((value,i)=>(value+noseBias[i])/2));
   noseUp = null;
+  noseBias = null;
   let saved = true;
-  try { localStorage.setItem(storageKey, JSON.stringify(mounting)); } catch { saved = false; }
-  reset();
+  try { localStorage.setItem(storageKey,JSON.stringify(mounting)); } catch { saved = false; }
+  // X -> Y, Y -> Z, Z -> X: top up, nose horizontal.
+  reset(false,[.5,.5,.5,.5]);
+  gravityReference = [0,0,1];
   calibrationButtons();
-  calibrationMessage(saved ? 'Mounting calibration saved. Use Reset orientation to set your reference pose.' :
-    'Mounting calibration active for this session. This browser could not save it.');
+  calibrationMessage((saved ? "Mounting and gyro calibrated. " : "Calibration active for this session. ") +
+    "For an upright reference, hold the nose up and still, then click Reset orientation.");
 };
 
-byId('clear').onclick = () => {
+byId("gyroBias").onclick = () => {
+  const pose = capturePose();
+  if (!pose) return;
+  saveGyroBias(pose.gyro);
+  calibrationButtons();
+  calibrationMessage("Gyro offset calibrated. Hold the nose upright and click Reset orientation before testing.");
+};
+
+byId("clear").onclick = () => {
   mounting = null;
   noseUp = null;
-  try { localStorage.removeItem(storageKey); } catch {}
+  noseBias = null;
+  gyroBias = [0,0,0];
+  try { localStorage.removeItem(storageKey); localStorage.removeItem(gyroBiasKey); } catch {}
   reset();
   calibrationButtons();
-  calibrationMessage('Default mapping: sensor +Z points toward the nose.');
+  calibrationMessage("Default mapping: sensor +Z points toward the nose.");
 };
 
 let recording = false;
@@ -460,8 +501,11 @@ function multiply(a, b) {
           w*j-x*k+y*s+z*i, w*k+x*j-y*i+z*s];
 }
 
+function toBody(values) {
+  return mounting ? mounting.map(axis=>dot3(axis,values)) : values;
+}
+
 function integrate(rate, dt) {
-  if (mounting) rate = mounting.map(axis => dot3(axis, rate));
   const speed = Math.hypot(...rate);
   if (!speed) return;
   const angle = speed * Math.PI / 180 * dt / 2;
@@ -469,6 +513,22 @@ function integrate(rate, dt) {
   const next = multiply(rotation, delta);
   const norm = Math.hypot(...next);
   rotation = next.map(value => value / norm);
+}
+
+function correctStillTilt(pose, dt) {
+  const up = toBody(pose.up);
+  const inverse = [rotation[0],...rotation.slice(1).map(v=>-v)];
+  const measured = multiply(multiply(rotation,[0,...up]),inverse).slice(1);
+  const error = cross(measured,gravityReference);
+  const sin = Math.hypot(...error);
+  const cos = Math.max(-1,Math.min(1,dot3(measured,gravityReference)));
+  if (sin < 1e-9 && cos > 0) return;
+  const axis = sin > 1e-9 ? error.map(v=>v/sin) : unit(cross(measured,Math.abs(measured[0]) < .8 ? [1,0,0] : [0,1,0]));
+  const angle = Math.atan2(sin,cos) * (1-Math.exp(-dt/.8)) / 2;
+  const correction = [Math.cos(angle),...axis.map(v=>v*Math.sin(angle))];
+  const next = multiply(correction,rotation);
+  const norm = Math.hypot(...next);
+  rotation = next.map(value=>value/norm);
 }
 
 function parse(line) {
@@ -486,12 +546,13 @@ function parse(line) {
   return { sequence, ms, values, barometer, altitude:null };
 }
 
-function reset(clearReadings = false) {
+function reset(clearReadings = false, pose = [1,0,0,0]) {
   if (frame !== null) cancelAnimationFrame(frame);
   frame = null;
   lastTime = null;
-  rotation = [1, 0, 0, 0];
+  rotation = pose;
   displayed = rotation;
+  gravityReference = null;
   previous = null;
   if (clearReadings) {
     missed = 0;
@@ -517,11 +578,14 @@ function receive(line, demo = false) {
   if (!sample) return;
   if (previous && (sample.sequence < previous.sequence || sample.ms < previous.ms)) reset(true);
   if (previous && sample.sequence === previous.sequence) return;
+  const dt = previous ? (sample.ms - previous.ms) / 1000 : 0;
   if (previous) {
     const gap = sample.sequence - previous.sequence;
-    const dt = (sample.ms - previous.ms) / 1000;
     missed += gap - 1;
-    if (gap === 1 && dt > 0 && dt <= 1) integrate(sample.values.slice(3), dt);
+    if (gap === 1 && dt > 0 && dt <= .25) {
+      const rate = sample.values.slice(3).map((value,i)=>(value+previous.values[i+3])/2-(demo ? 0 : gyroBias[i]));
+      integrate(demo ? rate : toBody(rate),dt);
+    }
   }
   previous = sample;
   if (!demo) {
@@ -536,7 +600,12 @@ function receive(line, demo = false) {
     if (stillSamples.length && sample.ms < stillSamples.at(-1).ms) stillSamples.length = 0;
     logPacket(sample, lastLiveArrival);
     stillSamples.push(sample);
-    while (stillSamples[0].ms < sample.ms - 750) stillSamples.shift();
+    while (stillSamples[0].ms < sample.ms - 3000) stillSamples.shift();
+    if (gravityReference && dt > 0 && dt <= .25) {
+      const quiet = stillSamples.filter(row=>row.ms >= sample.ms-450);
+      const pose = stationaryPose(quiet,300,6,3,true);
+      if (pose) correctStillTilt(pose,dt);
+    }
     if (!liveSamples) { liveSamples = true; calibrationButtons(); }
   }
   recentTimes.push(sample.ms);
@@ -1087,7 +1156,14 @@ byId('disconnect').onclick = async () => {
   buttons();
   await reader.cancel().catch(() => {});
 };
-byId('zero').onclick = () => reset();
+byId('zero').onclick = () => {
+  const fresh = liveSamples && performance.now()-lastLiveArrival < 500;
+  const pose = fresh && stationaryPose(stillSamples,500,8,5,true);
+  reset();
+  if (pose) gravityReference = toBody(pose.up);
+  if (liveSamples) calibrationMessage(pose ? 'Orientation reset. Stationary tilt correction active.' :
+    'Orientation reset. Hold the rocket still, then reset again to enable stationary tilt correction.');
+};
 byId('demo').onclick = () => {
   if (simulator) {
     stopDemo();
