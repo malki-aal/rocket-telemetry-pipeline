@@ -5,23 +5,25 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Rocket Telemetry</title>
 <style>
-:root{color-scheme:dark;font:16px system-ui,sans-serif;background:#0d1522;color:#ebf2fa}
+:root{color-scheme:dark;font:16px system-ui,sans-serif;background:#101010;color:#f5f4ef}
 body{max-width:1040px;margin:0 auto;padding:32px 20px}
 h1{margin:0 0 16px;font-size:clamp(2rem,5vw,3rem);letter-spacing:-.04em}
-h2{font-size:1rem;margin:0 0 12px}p{line-height:1.5;color:#adbed1}
+h2{font-size:1rem;margin:0 0 12px}p{line-height:1.5;color:#c1bfbb}
 .controls{display:flex;gap:8px;flex-wrap:wrap}
-button{font:inherit;font-weight:650;border:1px solid #3b526b;border-radius:8px;padding:9px 13px;background:#172538;color:#ebf2fa;cursor:pointer}
-button:first-child{background:#8ce3ec;color:#0d1522;border-color:#8ce3ec}
+button{font:inherit;font-weight:650;border:1px solid #545454;border-radius:8px;padding:9px 13px;background:#272727;color:#f5f4ef;cursor:pointer}
+button:first-child{background:#ff781f;color:#101010;border-color:#ff781f}
 button:disabled{opacity:.45;cursor:default}button:focus-visible{outline:2px solid #fff;outline-offset:3px}
 main{display:grid;grid-template-columns:1.55fr 1fr;gap:16px}
-section{background:#121e2e;border:1px solid #2a3c52;border-radius:14px;padding:16px;min-width:0}
-canvas{width:100%;height:340px;display:block;background:#0d1725;border-radius:8px}
+section{background:#1b1b1b;border:1px solid #353535;border-radius:14px;padding:16px;min-width:0}
+canvas{width:100%;height:340px;display:block;background:#121212;border-radius:8px}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;text-align:right}
-th,td{padding:8px;border-bottom:1px solid #2a3c52}th:first-child{text-align:left}
+th,td{padding:8px;border-bottom:1px solid #353535}th:first-child{text-align:left}
 #status{min-height:1.5em}#packet{overflow-wrap:anywhere;font:13px ui-monospace,monospace}
 .run-plot svg{display:block;width:100%;height:auto;border-radius:8px}
-.run-plot{margin-top:12px} #plotPoint{position:sticky;top:0;z-index:1;background:#121e2e;padding:8px 0;min-height:2.7em} #freshness{margin:0 0 12px} #freshness[data-stale="true"]{color:#ffbd80}
+.run-plot{margin-top:12px} #plotPoint{position:sticky;top:0;z-index:1;background:#1b1b1b;padding:8px 0;min-height:2.7em} #freshness{margin:0 0 12px} #freshness[data-stale="true"]{color:#ffbd80}
 .small{font-size:.9rem} @media(max-width:680px){main{grid-template-columns:1fr}}
+label{align-self:center} input[type=file]{font:inherit;max-width:100%;accent-color:#ff781f}
+#replayStatus{min-height:1.5em}
 </style>
 </head>
 <body>
@@ -63,11 +65,21 @@ th,td{padding:8px;border-bottom:1px solid #2a3c52}th:first-child{text-align:left
 <p class="small">Keep the sensor fixed in its mount. Brace the rocket nose straight up for three seconds, then capture it. Next, support the rocket horizontally with its marked top facing up for three seconds and capture the second pose.</p>
 <div class="controls">
 <button id="nose" disabled>Capture nose up</button>
-<button id="top" disabled>Capture top up</button>
+<button id="top" disabled>Capture marked side up</button>
 <button id="gyroBias" disabled>Calibrate gyro while still</button>
 <button id="clear">Clear calibration</button>
 </div>
 <p id="calibration" class="small" role="status"></p>
+</section>
+<section style="margin-top:16px">
+<h2>Offline orientation replay</h2>
+<p class="small">Try the synthetic right-turn check or import a FireBeetle LOG READ export. Replay starts nose-up and uses the saved mounting calibration for real logs.</p>
+<div class="controls">
+<button id="fixture">Play synthetic 90° check</button>
+<button id="stopReplay" disabled>Stop replay</button>
+<label for="openCSV">Onboard CSV</label><input id="openCSV" type="file" accept=".csv,.txt">
+</div>
+<p id="replayStatus" class="small" role="status"></p>
 </section>
 <section style="margin-top:16px">
 <h2>Bench timing test</h2>
@@ -110,6 +122,7 @@ let reader = null;
 let closing = false;
 let simulator = null;
 let connecting = false;
+let replay = null;
 const status = message => { if (byId('status').textContent !== message) byId('status').textContent = message; };
 
 const dot3 = (a,b) => a.reduce((sum,value,i) => sum + value*b[i],0);
@@ -143,7 +156,7 @@ function calibrationButtons() {
   byId('nose').disabled = !liveSamples;
   byId('top').disabled = !liveSamples || !noseUp;
   byId('gyroBias').disabled = !liveSamples;
-  byId('clear').disabled = !mounting && !noseUp && !gyroBias.some(Boolean);
+  byId('clear').disabled = !!replay || (!mounting && !noseUp && !gyroBias.some(Boolean));
 }
 
 function clearCapture() {
@@ -270,7 +283,7 @@ function updateFreshness(now = performance.now()) {
   const badge = byId("freshness");
   const age = lastLiveArrival === null ? 0 : Math.max(0, now-lastLiveArrival);
   const stale = age >= 500;
-  const message = lastLiveArrival === null ? "Waiting for live IMU data" : stale ?
+  const message = replay ? "Offline replay · body axes" : lastLiveArrival === null ? "Waiting for live IMU data" : stale ?
     "Stale · Last update " + (age/1000).toFixed(1) + " s ago" : "Live IMU updates";
   if (badge.textContent !== message) badge.textContent = message;
   badge.dataset.stale = String(stale);
@@ -285,6 +298,7 @@ function recorderButtons() {
 function finishRecording(reason = '') {
   if (!recording) return;
   recording = false;
+  buttons();
   const count = rows.filter(row => row.sample.barometer !== null).length;
   showBarometerCoverage(count,rows.length);
   const showsPlots = rows.length >= 2;
@@ -308,6 +322,7 @@ byId('record').onclick = () => {
   plotIds.map(byId).forEach(chart => { chart.hidden = true; chart.innerHTML = ''; });
   byId('plotPoint').hidden = true;
   recording = true;
+  buttons();
   byId('recStatus').textContent = 'Recording live IMU packets…';
   recorderButtons();
 };
@@ -616,12 +631,10 @@ function receive(line, demo = false) {
   byId('details').textContent = 'Packet ' + sample.sequence + ' · ' + (sample.ms / 1000).toFixed(2)
     + ' s since boot · ' + rate + ' · ' + missed + ' missed packets';
   byId('packet').textContent = line.trim();
-  status(demo ? 'Demo mode · simulated readings' : 'Live · receiving IMU packets');
+  if (!replay) status(demo ? 'Demo mode · simulated readings' : 'Live · receiving IMU packets');
   if (frame === null) frame = requestAnimationFrame(animate);
 }
 
-// Exterior mesh from Estes-Green-Eggs.stl, The Rocketry Forum, uploaded by BEC.
-// https://www.rocketryforum.com/designs/estes-green-eggs.5525/
 // Display mesh based on the Olympus kit's proportions, with the nose on +Z.
 const meshVertices = [];
 const renderFaces = [];
@@ -741,7 +754,7 @@ function draw() {
     return {x:width/2 + x*scale, y:height/2 - (z*Math.cos(tilt)-y*Math.sin(tilt))*scale,
       depth:y*Math.cos(tilt)+z*Math.sin(tilt)};
   }
-  ctx.strokeStyle = '#273d55';
+  ctx.strokeStyle = '#44342a';
   ctx.setLineDash([4,6]);
   ctx.beginPath();
   ctx.moveTo(width/2, 14);
@@ -774,9 +787,12 @@ function draw() {
 }
 
 function buttons() {
-  byId('connect').disabled = connecting || !!port;
+  byId("fixture").disabled = byId("openCSV").disabled = !canReplay();
+  byId("stopReplay").disabled = !replay;
+  byId("zero").disabled = !!replay;
+  byId('connect').disabled = !!replay || connecting || !!port;
   byId('disconnect').disabled = !reader || closing;
-  byId('demo').disabled = connecting || !!port;
+  byId('demo').disabled = !!replay || connecting || !!port;
   byId('demo').textContent = simulator ? 'Stop demo' : 'Start demo';
 }
 
@@ -870,7 +886,111 @@ byId('demo').onclick = () => {
   simulator = setInterval(tick,intervalMs);
   buttons();
 };
+const syntheticReplayCSV = "sequence,sender_ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,pressure_pa,barometer_temp_c,wifi_connected,imu_ok\n0,0,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n1,50,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n2,100,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n3,150,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n4,200,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n5,250,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n6,300,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n7,350,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n8,400,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n9,450,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n10,500,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n11,550,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n12,600,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n13,650,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n14,700,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n15,750,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n16,800,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n17,850,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n18,900,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n19,950,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n20,1000,1.000000,-0.000000,0,0,0,0,101325,22,0,1\n21,1050,0.996917,-0.078459,0,0,-90,0,101325,22,0,1\n22,1100,0.987688,-0.156434,0,0,-90,0,101325,22,0,1\n23,1150,0.972370,-0.233445,0,0,-90,0,101325,22,0,1\n24,1200,0.951057,-0.309017,0,0,-90,0,101325,22,0,1\n25,1250,0.923880,-0.382683,0,0,-90,0,101325,22,0,1\n26,1300,0.891007,-0.453990,0,0,-90,0,101325,22,0,1\n27,1350,0.852640,-0.522499,0,0,-90,0,101325,22,0,1\n28,1400,0.809017,-0.587785,0,0,-90,0,101325,22,0,1\n29,1450,0.760406,-0.649448,0,0,-90,0,101325,22,0,1\n30,1500,0.707107,-0.707107,0,0,-90,0,101325,22,0,1\n31,1550,0.649448,-0.760406,0,0,-90,0,101325,22,0,1\n32,1600,0.587785,-0.809017,0,0,-90,0,101325,22,0,1\n33,1650,0.522499,-0.852640,0,0,-90,0,101325,22,0,1\n34,1700,0.453990,-0.891007,0,0,-90,0,101325,22,0,1\n35,1750,0.382683,-0.923880,0,0,-90,0,101325,22,0,1\n36,1800,0.309017,-0.951057,0,0,-90,0,101325,22,0,1\n37,1850,0.233445,-0.972370,0,0,-90,0,101325,22,0,1\n38,1900,0.156434,-0.987688,0,0,-90,0,101325,22,0,1\n39,1950,0.078459,-0.996917,0,0,-90,0,101325,22,0,1\n40,2000,0.000000,-1.000000,0,0,-90,0,101325,22,0,1\n41,2050,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n42,2100,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n43,2150,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n44,2200,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n45,2250,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n46,2300,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n47,2350,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n48,2400,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n49,2450,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n50,2500,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n51,2550,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n52,2600,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n53,2650,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n54,2700,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n55,2750,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n56,2800,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n57,2850,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n58,2900,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n59,2950,0.000000,-1.000000,0,0,0,0,101325,22,0,1\n60,3000,0.000000,-1.000000,0,0,0,0,101325,22,0,1";
+
+function readOnboardCSV(text) {
+  const header = "sequence,sender_ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,pressure_pa,barometer_temp_c,wifi_connected,imu_ok";
+  const lines = text.split(/\r?\n/).map(line => line.trim());
+  const start = lines.indexOf(header);
+  if (start < 0 || start !== lines.lastIndexOf(header)) {
+    throw new Error("Choose a single FireBeetle LOG READ export.");
+  }
+  const samples = [];
+  let skipped = 0;
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line === "END LOG") break;
+    if (!line) continue;
+    const columns = line.split(",");
+    if (columns.length !== 12 || !["0","1"].includes(columns[11])) {
+      throw new Error("Malformed onboard CSV at line " + (i + 1) + ".");
+    }
+    if (columns[11] === "0") { skipped++; continue; }
+    const sample = parse("IMU," + columns.slice(0,10).join(","));
+    const last = samples.at(-1);
+    if (!sample || (last && (sample.ms <= last.ms || sample.sequence <= last.sequence))) {
+      throw new Error("Invalid or out-of-order IMU reading at line " + (i + 1) + ".");
+    }
+    samples.push(sample);
+  }
+  if (samples.length < 2) throw new Error("Replay needs at least two valid IMU samples.");
+  return {samples, skipped};
+}
+
+function canReplay() {
+  return !port && !connecting && !simulator && !recording && !replay;
+}
+
+function stopReplay(completed = false) {
+  if (!replay) return;
+  const {label, index, samples, skipped} = replay;
+  replay = null;
+  buttons();
+  calibrationButtons();
+  updateFreshness();
+  status(label + (completed ? " · Replay complete" : " · Replay stopped"));
+  byId("replayStatus").textContent = index + " of " + samples.length + " IMU readings played"
+    + (skipped ? " · " + skipped + " invalid readings skipped" : "") + ".";
+}
+
+function playReplay({samples, skipped}, axes, bias, label) {
+  if (!canReplay()) return;
+  clearCapture();
+  reset(true);
+  const run = {samples, skipped, label, index:0};
+  replay = run;
+  buttons();
+  calibrationButtons();
+  updateFreshness();
+  status(label + " · Playing from a nose-up reference");
+  const start = performance.now();
+  const firstMs = samples[0].ms;
+  function tick() {
+    if (replay !== run) return;
+    const elapsed = performance.now() - start;
+    while (run.index < samples.length && samples[run.index].ms - firstMs <= elapsed) {
+      const sample = samples[run.index++];
+      const accel = sample.values.slice(0,3);
+      const gyro = sample.values.slice(3).map((value, i) => value - bias[i]);
+      const body = [...axes.map(axis => dot3(axis,accel)), ...axes.map(axis => dot3(axis,gyro))];
+      receive(["IMU",sample.sequence,sample.ms,...body].join(","), true);
+    }
+    byId("replayStatus").textContent = run.index + " of " + samples.length + " IMU readings · body axes";
+    if (run.index === samples.length) stopReplay(true);
+    else requestAnimationFrame(tick);
+  }
+  tick();
+}
+
+byId("fixture").onclick = () => {
+  playReplay(readOnboardCSV(syntheticReplayCSV), [[0,0,1],[0,-1,0],[1,0,0]], [0,0,0], "Synthetic 90° check");
+};
+byId("stopReplay").onclick = () => stopReplay();
+byId("openCSV").onchange = async event => {
+  const input = event.target;
+  const [file] = input.files;
+  input.value = "";
+  if (!file || !canReplay()) return;
+  try {
+    const text = await file.text();
+    if (!canReplay()) return;
+    const log = readOnboardCSV(text);
+    if (text.trim() === syntheticReplayCSV.trim()) {
+      byId("fixture").onclick();
+      return;
+    }
+    if (!mounting) throw new Error("Calibrate the installed IMU live, then disconnect before replaying its CSV.");
+    const start = log.samples[0].ms;
+    const initial = log.samples.filter(sample => sample.ms - start <= 3000);
+    const still = stationaryPose(initial,2400,36,10);
+    playReplay(log, mounting, still ? still.gyro : gyroBias, "Onboard CSV replay");
+  } catch (error) {
+    byId("replayStatus").textContent = error.message;
+  }
+};
+
 clearCapture();
+buttons();
 setInterval(updateFreshness,100);
 new ResizeObserver(draw).observe(canvas);
 draw();
